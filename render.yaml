@@ -2,6 +2,7 @@ services:
   - type: web
     name: research-mind-api
     runtime: docker
+    plan: free
     dockerfilePath: ./backend/Dockerfile
     dockerContext: ./backend
     healthCheckPath: /health
@@ -15,6 +16,7 @@ services:
   - type: web
     name: research-mind-web
     runtime: docker
+    plan: free
     dockerfilePath: ./frontend/Dockerfile
     dockerContext: ./frontend
     autoDeploy: true
