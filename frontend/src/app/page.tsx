@@ -1,92 +1,139 @@
 "use client";
 
-import { useState, useRef, useEffect } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { AlertCircle, ArrowRight, Menu, Search } from "lucide-react";
+import Composer from "@/components/Composer";
+import Progress from "@/components/Progress";
+import Report from "@/components/Report";
+import Sidebar from "@/components/Sidebar";
+import {
+  HISTORY_MAX,
+  now,
+  parseHistory,
+  readHistoryRaw,
+  subscribeHistory,
+  writeHistory,
+  type HistoryItem,
+  type ResearchResponse,
+} from "@/lib/research";
 
-interface ResearchResponse {
+const SUGGESTIONS = [
+  {
+    tag: "Technology",
+    title: "Top AI trends in 2026",
+    desc: "What's shaping products, infrastructure and research this year.",
+  },
+  {
+    tag: "Science",
+    title: "Latest breakthroughs in quantum computing",
+    desc: "Hardware milestones, error correction and real-world use cases.",
+  },
+  {
+    tag: "Engineering",
+    title: "How does retrieval-augmented generation work?",
+    desc: "Architecture, components and common failure modes.",
+  },
+  {
+    tag: "Developer tools",
+    title: "Best Python frameworks for machine learning",
+    desc: "How the main options compare and when to pick each.",
+  },
+];
+
+interface ActiveRun {
   query: string;
-  reports: string[];
-  summaries: string[];
-  iterations: number;
-}
-
-interface LogEntry {
-  text: string;
-  type: string;
+  depth: number;
+  passesDone: number;
+  compiling: boolean;
+  steps: string[];
+  startedAt: number;
 }
 
 export default function Home() {
   const [query, setQuery] = useState("");
-  const [iterations, setIterations] = useState(2);
-  const [loading, setLoading] = useState(false);
-  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [depth, setDepth] = useState(2);
+  const [active, setActive] = useState<ActiveRun | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [results, setResults] = useState<ResearchResponse | null>(null);
-  const [openCards, setOpenCards] = useState<Record<number, boolean>>({});
-  const [openRaw, setOpenRaw] = useState<Record<number, boolean>>({});
+  const [online, setOnline] = useState<boolean | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
 
-  // Pipeline state
-  const [pipeState, setPipeState] = useState({
-    start: "",
-    researcher: "",
-    judge: "",
-    end: "",
-  });
-  const [arrows, setArrows] = useState([false, false, false]);
-
-  const termBodyRef = useRef<HTMLDivElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const mainRef = useRef<HTMLElement>(null);
 
   const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
 
+  const historyRaw = useSyncExternalStore(subscribeHistory, readHistoryRaw, () => "[]");
+  const history = useMemo(() => parseHistory(historyRaw), [historyRaw]);
+  const selected = history.find((h) => h.id === selectedId) ?? null;
+  const loading = active !== null;
+
+  /* Backend health */
   useEffect(() => {
-    if (termBodyRef.current) {
-      termBodyRef.current.scrollTop = termBodyRef.current.scrollHeight;
-    }
-  }, [logs]);
+    let cancelled = false;
+    const check = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/health`, { cache: "no-store" });
+        if (!cancelled) setOnline(res.ok);
+      } catch {
+        if (!cancelled) setOnline(false);
+      }
+    };
+    check();
+    const t = setInterval(check, 30000);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+    };
+  }, [API_BASE]);
 
-  const addLog = (text: string, type = "") => {
-    setLogs((prev) => [...prev, { text, type }]);
-  };
+  const scrollTop = () => mainRef.current?.scrollTo({ top: 0 });
 
-  const resetPipeline = () => {
-    setPipeState({ start: "", researcher: "", judge: "", end: "" });
-    setArrows([false, false, false]);
-  };
-
-  const toggleCard = (index: number) => {
-    setOpenCards((prev) => ({ ...prev, [index]: !prev[index] }));
-  };
-
-  const toggleRaw = (index: number) => {
-    setOpenRaw((prev) => ({ ...prev, [index]: !prev[index] }));
-  };
-
-  const runResearch = async () => {
-    if (!query.trim()) {
-      setError("Query cannot be empty.");
-      return;
-    }
+  const newResearch = () => {
+    if (loading) return;
+    setSelectedId(null);
     setError(null);
-    setLoading(true);
-    setLogs([]);
-    setResults(null);
-    resetPipeline();
+    setQuery("");
+    setSidebarOpen(false);
+    scrollTop();
+  };
 
-    setPipeState((prev) => ({ ...prev, start: "done" }));
-    setArrows([true, false, false]);
+  /* Cmd/Ctrl+K → new research */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        newResearch();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
 
-    addLog("Initialising agent...", "info");
-    addLog(`query: "${query}"`, "");
-    addLog(`max_iterations: ${iterations}`, "");
-    addLog("model: Llama + tavily-search", "");
-    addLog("Building StateGraph...", "info");
+  const stop = () => abortRef.current?.abort();
+
+  const runResearch = async (override?: string, overrideDepth?: number) => {
+    const q = (override ?? query).trim();
+    const d = overrideDepth ?? depth;
+    if (!q || loading) return;
+
+    setQuery(q);
+    setDepth(d);
+    setError(null);
+    setSelectedId(null);
+    setSidebarOpen(false);
+    scrollTop();
+
+    const startedAt = now();
+    setActive({ query: q, depth: d, passesDone: 0, compiling: false, steps: [], startedAt });
+
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     try {
-      const url = `${API_BASE}/research/stream?query=${encodeURIComponent(query)}&max_iterations=${iterations}`;
-      const response = await fetch(url);
-
+      const url = `${API_BASE}/research/stream?query=${encodeURIComponent(q)}&max_iterations=${d}`;
+      const response = await fetch(url, { signal: controller.signal });
       if (!response.ok) throw new Error(`Server responded with ${response.status}`);
-
-      setPipeState((prev) => ({ ...prev, researcher: "active" }));
 
       const reader = response.body?.getReader();
       const decoder = new TextDecoder();
@@ -98,254 +145,214 @@ export default function Home() {
           if (done) break;
 
           buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n\n");
-          buffer = lines.pop() || "";
+          const chunks = buffer.split("\n\n");
+          buffer = chunks.pop() || "";
 
-          for (const line of lines) {
-            if (!line.startsWith("data: ")) continue;
-            const data = JSON.parse(line.slice(6));
-
-            if (data.done) {
-              setPipeState({ start: "done", researcher: "done", judge: "done", end: "done" });
-              setArrows([true, true, true]);
-              addLog("Agent complete.", "done");
-              break;
-            }
-
-            addLog(`[iter ${data.iteration}] node: ${data.node}`, "info");
-            if (data.summary) {
-              addLog(`Finding: ${data.summary.slice(0, 120)}...`, "done");
-            }
-
-            setPipeState((prev) => ({ ...prev, researcher: "active", judge: "active" }));
-            setArrows([true, true, false]);
+          for (const chunk of chunks) {
+            if (!chunk.startsWith("data: ")) continue;
+            const data = JSON.parse(chunk.slice(6));
+            if (data.done) continue;
+            const first = data.summary ? String(data.summary).split(/(?<=[.!?])\s/)[0] : "";
+            setActive((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    passesDone: Math.max(prev.passesDone, data.iteration),
+                    steps: first ? [...prev.steps, first] : prev.steps,
+                  }
+                : prev
+            );
           }
         }
       }
 
-      addLog("Fetching complete results...", "info");
+      setActive((prev) => (prev ? { ...prev, compiling: true, passesDone: d } : prev));
       const fullRes = await fetch(`${API_BASE}/research`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query, max_iterations: iterations }),
+        body: JSON.stringify({ query: q, max_iterations: d }),
+        signal: controller.signal,
       });
 
       if (!fullRes.ok) {
-        const err = await fullRes.json();
-        throw new Error(err.detail || "Unknown server error");
+        const err = await fullRes.json().catch(() => null);
+        throw new Error(err?.detail || `Server responded with ${fullRes.status}`);
       }
 
-      const data: ResearchResponse = await fullRes.json();
-      setResults(data);
-
-      const initialOpenState: Record<number, boolean> = {};
-      data.summaries.forEach((_, i) => (initialOpenState[i] = true));
-      setOpenCards(initialOpenState);
-    } catch (err: any) {
-      setError(err.message || "An unexpected error occurred.");
-      addLog("Failed: " + err.message, "warn");
+      const results: ResearchResponse = await fullRes.json();
+      const item: HistoryItem = {
+        id: crypto.randomUUID(),
+        query: q,
+        depth: d,
+        createdAt: now(),
+        durationMs: now() - startedAt,
+        results,
+      };
+      writeHistory([item, ...history].slice(0, HISTORY_MAX));
+      setSelectedId(item.id);
+      setQuery("");
+      setOnline(true);
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setError("Research stopped.");
+      } else if (err instanceof TypeError) {
+        setOnline(false);
+        setError(
+          `Can't reach the research server at ${API_BASE}. Make sure the backend is running, then try again.`
+        );
+      } else {
+        setError(err instanceof Error ? err.message : "An unexpected error occurred.");
+      }
     } finally {
-      setLoading(false);
+      setActive(null);
+      abortRef.current = null;
     }
   };
 
-  const getPrefix = (type: string) => {
-    switch (type) {
-      case "warn": return "!";
-      case "info": return "$";
-      case "done": return "+";
-      default: return ">";
-    }
+  const deleteItem = (id: string) => {
+    writeHistory(history.filter((h) => h.id !== id));
+    if (selectedId === id) setSelectedId(null);
+  };
+
+  const clearAll = () => {
+    if (!window.confirm("Delete all saved research from this browser?")) return;
+    writeHistory([]);
+    setSelectedId(null);
+  };
+
+  const composerProps = {
+    value: query,
+    onChange: setQuery,
+    depth,
+    onDepth: setDepth,
+    onSubmit: () => runResearch(),
+    onStop: stop,
+    loading,
   };
 
   return (
-    <div className="container">
-      {/* Header */}
-      <header>
-        <div className="header-badge">
-          LangGraph Agent — Powered by LLama + Tavily
-        </div>
-        <h1>ResearchMind</h1>
-        <p className="subtitle">
-          // multi-iteration AI research agent with iterative retrieval
-        </p>
-      </header>
+    <div className="app">
+      <Sidebar
+        items={history}
+        activeId={selectedId}
+        online={online}
+        open={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+        onNew={newResearch}
+        onSelect={(id) => {
+          if (loading) return;
+          setSelectedId(id);
+          setError(null);
+          setSidebarOpen(false);
+          scrollTop();
+        }}
+        onDelete={deleteItem}
+        onClear={clearAll}
+      />
 
-      {/* Input Card */}
-      <div className="input-card">
-        <div className="input-label">// research_query.txt</div>
-        <div className="input-row">
-          <textarea
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="e.g. What are the top 3 AI trends in 2026?"
-            rows={3}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                runResearch();
-              }
-            }}
-          />
-        </div>
-
-        <div className="suggestions">
-          {[
-            "Top AI trends in 2026",
-            "Latest breakthroughs in quantum computing",
-            "How does RAG work in LLMs?",
-            "Best Python frameworks for ML in 2025",
-          ].map((text) => (
-            <span
-              key={text}
-              className="suggestion-chip"
-              onClick={() => setQuery(text)}
-            >
-              {text}
-            </span>
-          ))}
-        </div>
-
-        <div style={{ height: "1px", background: "var(--border)", margin: "1.25rem 0" }} />
-
-        <div className="controls-row">
-          <div className="iter-control">
-            <span>Iterations</span>
-            <input
-              type="range"
-              min="1"
-              max="5"
-              value={iterations}
-              step="1"
-              onChange={(e) => setIterations(parseInt(e.target.value))}
-            />
-            <span className="iter-val">{iterations}</span>
-            <span style={{ color: "var(--text3)", fontSize: "11px" }}>
-              (more = deeper research)
-            </span>
-          </div>
-
-          <button
-            className={`run-btn ${loading ? "loading" : ""}`}
-            onClick={runResearch}
-            disabled={loading}
-          >
-            {loading ? (
-              <>
-                <span className="spinner"></span>
-                <span className="btn-text">RESEARCHING...</span>
-              </>
-            ) : (
-              <span className="btn-icon">&#9654; RUN AGENT</span>
-            )}
+      <div className="content">
+        <div className="mobile-bar">
+          <button className="icon-btn" onClick={() => setSidebarOpen(true)} aria-label="Open sidebar">
+            <Menu size={18} />
           </button>
+          <span className="brand">ResearchMind</span>
         </div>
-      </div>
 
-      {/* Pipeline Visualiser */}
-      <div className="pipeline">
-        <div className="pipe-node">
-          <div className={`pipe-dot ${pipeState.start}`}>&#9679;</div>
-          <span className={`pipe-label ${pipeState.start}`}>START</span>
-        </div>
-        <div className={`pipe-arrow ${arrows[0] ? "active" : ""}`} />
-        <div className="pipe-node">
-          <div className={`pipe-dot ${pipeState.researcher}`}>&#128269;</div>
-          <span className={`pipe-label ${pipeState.researcher}`}>RESEARCHER</span>
-        </div>
-        <div className={`pipe-arrow ${arrows[1] ? "active" : ""}`} />
-        <div className="pipe-node">
-          <div className={`pipe-dot ${pipeState.judge}`}>&#9878;</div>
-          <span className={`pipe-label ${pipeState.judge}`}>JUDGE</span>
-        </div>
-        <div className={`pipe-arrow ${arrows[2] ? "active" : ""}`} />
-        <div className="pipe-node">
-          <div className={`pipe-dot ${pipeState.end}`}>&#9632;</div>
-          <span className={`pipe-label ${pipeState.end}`}>END</span>
-        </div>
-      </div>
-
-      {/* Error */}
-      {error && <div className="error-box">// ERROR: {error}</div>}
-
-      {/* Terminal log */}
-      {logs.length > 0 && (
-        <div className="terminal">
-          <div className="terminal-header">
-            <div className="term-dots">
-              <div className="term-dot"></div>
-              <div className="term-dot"></div>
-              <div className="term-dot"></div>
-            </div>
-            <span className="term-title">agent_log — live output</span>
-          </div>
-          <div className="terminal-body" ref={termBodyRef}>
-            {logs.map((log, i) => (
-              <div key={i} className="log-line">
-                <span className={`log-prefix ${log.type === "done" ? "info" : log.type}`}>
-                  {getPrefix(log.type)}
-                </span>
-                <span className={`log-text ${log.type === "done" ? "highlight" : ""}`}>
-                  {log.text}
-                </span>
+        <main className="main" ref={mainRef}>
+          {active ? (
+            <div className="container container-narrow">
+              <Progress
+                query={active.query}
+                depth={active.depth}
+                passesDone={active.passesDone}
+                compiling={active.compiling}
+                steps={active.steps}
+                startedAt={active.startedAt}
+              />
+              <div className="stop-row">
+                <button className="btn btn-secondary" onClick={stop}>
+                  Stop research
+                </button>
               </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Results */}
-      {results && (
-        <div className="results-section">
-          <div className="results-header">
-            <div className="results-title">Research Findings</div>
-            <div className="results-meta">
-              {results.iterations} iteration{results.iterations !== 1 ? "s" : ""} · {results.reports.length} report{results.reports.length !== 1 ? "s" : ""}
             </div>
-          </div>
-
-          <div className="stats-bar">
-            <div className="stat-pill">
-              <div className="stat-dot" style={{ background: "var(--accent)" }} />
-              <span className="stat-key">query</span>
-              <span className="stat-val" style={{ maxWidth: "200px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {results.query}
-              </span>
-            </div>
-            <div className="stat-pill">
-              <div className="stat-dot" style={{ background: "var(--accent2)" }} />
-              <span className="stat-key">iterations</span>
-              <span className="stat-val">{results.iterations}</span>
-            </div>
-            <div className="stat-pill">
-              <div className="stat-dot" style={{ background: "var(--accent4)" }} />
-              <span className="stat-key">sources</span>
-              <span className="stat-val">{results.reports.length}</span>
-            </div>
-          </div>
-
-          <div>
-            {results.summaries.map((summary, i) => (
-              <div key={i} className={`result-card ${openCards[i] ? "open" : ""}`}>
-                <div className="result-card-header" onClick={() => toggleCard(i)}>
-                  <span className="iter-badge">ITER {i + 1}</span>
-                  <span className="result-card-title">Research Pass {i + 1}</span>
-                  <span className="chevron">&#9660;</span>
-                </div>
-                <div className="result-card-body">
-                  <div className="summary-text">{summary}</div>
-                  <span className="raw-toggle" onClick={() => toggleRaw(i)}>
-                    {openRaw[i] ? "// hide raw search data" : "// show raw search data"}
-                  </span>
-                  {openRaw[i] && (
-                    <div className="raw-data">{results.reports[i] || ""}</div>
-                  )}
-                </div>
+          ) : selected ? (
+            <div className="container">
+              <Report item={selected} onRerun={() => runResearch(selected.query, selected.depth)} />
+              <div className="followup">
+                <p className="followup-label">Research something else</p>
+                <Composer {...composerProps} compact placeholder="Ask a new question…" />
               </div>
-            ))}
-          </div>
-        </div>
-      )}
+            </div>
+          ) : (
+            <div className="container container-narrow">
+              <section className="hero">
+                <span className="hero-mark" aria-hidden="true">
+                  <Search size={20} strokeWidth={2.25} />
+                </span>
+                <h1>What would you like to research?</h1>
+                <p>
+                  Ask a question and ResearchMind searches the web in several passes, then writes up
+                  what it finds — with sources you can check.
+                </p>
+              </section>
+
+              <Composer {...composerProps} autoFocus />
+
+              {error && (
+                <div className="error" role="alert">
+                  <AlertCircle size={16} />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              <section className="suggestions" aria-label="Suggested questions">
+                <h2 className="section-title">Try one of these</h2>
+                <div className="suggest-grid">
+                  {SUGGESTIONS.map((s) => (
+                    <button
+                      key={s.title}
+                      className="suggest-card"
+                      onClick={() => runResearch(s.title)}
+                    >
+                      <span className="suggest-tag">{s.tag}</span>
+                      <span className="suggest-title">{s.title}</span>
+                      <span className="suggest-desc">{s.desc}</span>
+                      <ArrowRight size={15} className="suggest-arrow" />
+                    </button>
+                  ))}
+                </div>
+              </section>
+
+              <section className="how" aria-label="How it works">
+                <h2 className="section-title">How it works</h2>
+                <ol className="how-steps">
+                  <li>
+                    <span className="how-num">1</span>
+                    <div>
+                      <strong>Search</strong>
+                      <p>Finds relevant pages on the web for your question.</p>
+                    </div>
+                  </li>
+                  <li>
+                    <span className="how-num">2</span>
+                    <div>
+                      <strong>Go deeper</strong>
+                      <p>Each extra pass looks for details earlier ones missed.</p>
+                    </div>
+                  </li>
+                  <li>
+                    <span className="how-num">3</span>
+                    <div>
+                      <strong>Summarize</strong>
+                      <p>Writes up findings and links every source it used.</p>
+                    </div>
+                  </li>
+                </ol>
+              </section>
+            </div>
+          )}
+        </main>
+      </div>
     </div>
   );
 }
