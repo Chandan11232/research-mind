@@ -138,6 +138,7 @@ export default function Home() {
       const reader = response.body?.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
+      let finalResult: ResearchResponse | null = null;
 
       if (reader) {
         while (true) {
@@ -151,13 +152,18 @@ export default function Home() {
           for (const chunk of chunks) {
             if (!chunk.startsWith("data: ")) continue;
             const data = JSON.parse(chunk.slice(6));
-            if (data.done) continue;
+            if (data.error) throw new Error(data.error);
+            if (data.done) {
+              finalResult = data.result as ResearchResponse;
+              continue;
+            }
             const first = data.summary ? String(data.summary).split(/(?<=[.!?])\s/)[0] : "";
             setActive((prev) =>
               prev
                 ? {
                     ...prev,
                     passesDone: Math.max(prev.passesDone, data.iteration),
+                    compiling: data.iteration >= prev.depth,
                     steps: first ? [...prev.steps, first] : prev.steps,
                   }
                 : prev
@@ -166,20 +172,8 @@ export default function Home() {
         }
       }
 
-      setActive((prev) => (prev ? { ...prev, compiling: true, passesDone: d } : prev));
-      const fullRes = await fetch(`${API_BASE}/research`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: q, max_iterations: d }),
-        signal: controller.signal,
-      });
-
-      if (!fullRes.ok) {
-        const err = await fullRes.json().catch(() => null);
-        throw new Error(err?.detail || `Server responded with ${fullRes.status}`);
-      }
-
-      const results: ResearchResponse = await fullRes.json();
+      if (!finalResult) throw new Error("The server ended the response before finishing.");
+      const results: ResearchResponse = finalResult;
       const item: HistoryItem = {
         id: crypto.randomUUID(),
         query: q,

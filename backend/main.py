@@ -138,34 +138,70 @@ async def run_research(req: ResearchRequest):
 async def stream_research(query: str, max_iterations: int = 2):
     if not query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
+    if max_iterations < 1 or max_iterations > 5:
+        raise HTTPException(
+            status_code=400, detail="max_iterations must be between 1 and 5."
+        )
 
     async def event_generator():
-        graph = build_graph(max_iterations)
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        DONE = object()
 
         def run():
-            return list(
-                graph.stream(
+            # Runs in a worker thread; hands each graph step to the event loop
+            # as soon as it finishes so the client sees live progress.
+            try:
+                graph = build_graph(max_iterations)
+                for step in graph.stream(
                     {"query": query, "reports": [], "summaries": [], "iteration": 0}
-                )
-            )
+                ):
+                    loop.call_soon_threadsafe(queue.put_nowait, step)
+            except Exception as exc:  # surfaced to the client as an error event
+                loop.call_soon_threadsafe(queue.put_nowait, exc)
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, DONE)
 
-        steps = await asyncio.to_thread(run)
-        for step in steps:
-            for node_name, state in step.items():
-                iteration = state.get("iteration", "?")
-                summaries = state.get("summaries", [])
-                latest_summary = summaries[-1] if summaries else ""
+        worker = loop.run_in_executor(None, run)
+
+        reports: List[str] = []
+        summaries: List[str] = []
+        iteration = 0
+
+        while True:
+            item = await queue.get()
+            if item is DONE:
+                break
+            if isinstance(item, Exception):
+                yield f"data: {json.dumps({'error': str(item) or 'Research failed.'})}\n\n"
+                await worker
+                return
+            for node_name, state in item.items():
+                reports += state.get("reports", [])
+                new_summaries = state.get("summaries", [])
+                summaries += new_summaries
+                iteration = state.get("iteration", iteration)
                 payload = {
                     "node": node_name,
                     "iteration": iteration,
-                    "summary": latest_summary,
+                    "summary": new_summaries[-1] if new_summaries else "",
                 }
                 yield f"data: {json.dumps(payload)}\n\n"
-                await asyncio.sleep(0.1)
 
-        yield 'data: {"done": true}\n\n'
+        await worker
+        result = {
+            "query": query,
+            "reports": reports,
+            "summaries": summaries,
+            "iterations": iteration,
+        }
+        yield f"data: {json.dumps({'done': True, 'result': result})}\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/health")
