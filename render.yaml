@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: research-mind-api
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false
+      - key: TAVILY_API_KEY
+        sync: false
+
+  - type: web
+    name: research-mind-web
+    runtime: docker
+    dockerfilePath: ./frontend/Dockerfile
+    dockerContext: ./frontend
+    autoDeploy: true
+    envVars:
+      # Public URL of the API service, e.g. https://research-mind-api.onrender.com
+      # Baked in at build time, so redeploy the web service if you change it.
+      - key: NEXT_PUBLIC_API_BASE
+        sync: false

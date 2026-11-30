@@ -15,5 +15,6 @@ USER appuser
 
 EXPOSE 8000
 
-# GROQ_API_KEY and TAVILY_API_KEY are injected at runtime (ECS task env / Secrets Manager)
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+# GROQ_API_KEY and TAVILY_API_KEY are injected at runtime (host env vars).
+# Render (and similar hosts) provide PORT; fall back to 8000 for local/docker-compose.
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]
